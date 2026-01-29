@@ -1,0 +1,1168 @@
+# 一、服务器基础环境配置--------------------------------------------------------
+## 1.1 服务器基础环境配置------------------------------------------------------------
+options(reticulate.conda_binary = "/scp-pub000/scp202505220925/bin/conda")
+random_port <- sample(12000:19999, size = 1) |> as.integer() |> paste0("L") |> as.expression() |> eval()
+options(ports = random_port)
+
+
+## 1.2 加载分析所需R包----------------------------------------------------------
+library(SCP)
+library(Seurat)
+library(BiocParallel)
+library(stringr)
+library(dplyr)
+library(magrittr)
+library(ggplot2)
+library(openxlsx)
+library(monocle)
+library(harmony)
+library(patchwork)
+library(pbapply)
+library(CellChat)
+library(NMF)
+library(ggalluvial)
+
+
+## 1.3 设置ggplot2绘图默认主题--------------------------------------------------
+my_global_theme <- theme_bw() + 
+                   theme(panel.grid = element_blank(),
+                         axis.text.x = element_text(size = 10, face = "bold"), 
+                         axis.text.y = element_text(size = 10)) 
+theme_set(my_global_theme)
+
+
+## 1.4 设置并行运算-------------------------------------------------------------
+register(MulticoreParam(workers = 64, progressbar = TRUE))
+
+
+# 二、读取文件------------------------------------------------------------------
+## 2.1 10X genomics标准三联文件读取---------------------------------------------
+
+
+
+## 2.2 h5ad格式文件读取---------------------------------------------------------
+
+
+## 2.3 h5格式文件读取-----------------------------------------------------------
+### 2.3.1 查看文件夹中所有.h5格式文件-------------------------------------------
+data_dir <- "./" 
+h5_files <- list.files(path = data_dir, pattern = "\\.h5$", full.names = TRUE)
+message("检测到以下文件：");print(h5_files)
+#### 一句话代码（封装R包）------
+h5_files <- get_h5_files(data_dir = "Documents/sc_test/")
+
+### 2.3.2 加载样本名及分组信息，创建Seurat对象----------------------------------
+# 此处根据自己文件的内容进行修改，主要内容为样本分组信息，创建Seurat对象
+obj_list <- list()
+for (file in h5_files) {
+  # 1. 提取样本名
+  file_name <- basename(file)
+  sample_id <- str_remove(file_name, "_raw_feature_bc_matrix\\.h5")
+  
+  # 2. 提取分组信息
+  group <- ifelse(str_detect(sample_id, "HV"), "HV", 
+                  ifelse(str_detect(sample_id, "MM"), "MM", "Unknown"))
+  
+  message(paste("正在读取:", sample_id, "| 分组:", group))
+  
+  # 3. 读取 h5 文件
+  counts <- Read10X_h5(file)
+  
+  if (is.list(counts)) {
+    message("  -> 检测到多模态数据，正在提取 Gene Expression...")
+    
+    # 通常 RNA 数据叫 "Gene Expression"，有时也可能在列表的第一项
+    if ("Gene Expression" %in% names(counts)) {
+      counts <- counts$`Gene Expression`
+    } else {
+      # 如果找不到名字，默认取列表的第一个矩阵
+      counts <- counts[[1]]
+    }
+  }
+  
+  # 4. 创建 Seurat 对象
+  srt <- CreateSeuratObject(counts = counts, 
+                            project = sample_id, 
+                            min.cells = 3, 
+                            min.features = 200)
+  
+  # 5. 添加 meta.data
+  srt$SampleID <- sample_id
+  srt$Group <- group
+  
+  # 放入列表
+  obj_list[[sample_id]] <- srt
+}
+
+# 6. 合并
+sc_obj <- merge(x = obj_list[[1]], y = obj_list[-1], 
+                add.cell.ids = names(obj_list))
+
+### 2.3.3 保存Seurat对象--------------------------------------------------------
+saveRDS(sc_obj, file = "sc_obj.rds")
+
+
+# 三、质量控制------------------------------------------------------------------
+# 加载Seurat对象
+sc_obj <- readRDS("sc_obj.rds")
+
+## 3.1 基本指控指标计算、双细胞及红细胞识别-------------------------------------
+sc_obj <- RunCellQC(
+  srt = sc_obj,
+  assay = "RNA",
+  db_method = "scDblFinder",      # 可以选择不同的双细胞去除方案：scDblFinder, Scrublet, DoubletDetection, scds_cxds, scds_bcds, scds_hybrid
+  qc_metrics = c("doublets", "outlier", "umi", "gene", "mito", "ribo"),
+  return_filtered = F,            # 不执行过滤
+  UMI_threshold = 500,
+  gene_threshold = 300,
+  mito_threshold = 20,            # 设置线粒体去除比例
+  ribo_threshold = 50)            # 设置核糖体去除比例
+
+# 红细胞识别
+HB.genes <- c("HBA1","HBA2","HBB","HBD","HBE1","HBG1","HBG2","HBM","HBQ1","HBZ")
+HB_m <- match(HB.genes, rownames(sc_obj@assays$RNA)) 
+HB.genes <- rownames(sc_obj@assays$RNA)[HB_m]
+HB.genes <- HB.genes[!is.na(HB.genes)] 
+sc_obj[["percent.HB"]] <- PercentageFeatureSet(sc_obj, features = HB.genes)
+
+
+## 3.2 观察指标分布-------------------------------------------------------------
+### 3.2.1 小提琴图观察指标分布--------------------------------------------------
+VlnPlot(sc_obj, 
+        features = c("nFeature_RNA", "nCount_RNA", "percent.mito", "percent.ribo", "percent.HB"), 
+        group.by = "Group", 
+        pt.size = 0,
+        ncol = 5)
+
+
+### 3.2.2 指控分布--------------------------------------------------------------
+CellStatPlot(srt = sc_obj, 
+             stat.by = "CellQC", 
+             group.by = "orig.ident", 
+             label = TRUE)
+
+
+### 3.2.3 剔除原因分析----------------------------------------------------------
+CellStatPlot(
+  srt = sc_obj,
+  stat.by = c(
+    "db_qc", "outlier_qc", "umi_qc", "gene_qc",
+    "mito_qc", "ribo_qc", "ribo_mito_ratio_qc", "species_qc"
+  ),
+  plot_type = "upset", stat_level = "Fail"
+) 
+
+## 3.3 过滤不合格细胞-----------------------------------------------------------
+sc_obj <- subset(sc_obj, subset = CellQC == "Pass" & percent.HB < 5)
+
+
+## 3.4 查看过滤后指标分布-------------------------------------------------------
+VlnPlot(sc_obj, 
+        features = c("nFeature_RNA", "nCount_RNA", "percent.mito", "percent.ribo", "percent.HB"), 
+        group.by = "Group", 
+        pt.size = 0,
+        ncol = 5)
+
+
+# 四、数据整合与降维聚类--------------------------------------------------------
+## 4.1 不同方法整合及比较-------------------------------------------------------
+
+
+
+
+## 4.2 Harmony整合--------------------------------------------------------------
+sc_obj <- Integration_SCP(
+  srtMerge = sc_obj,   # A merged seurar object.
+  batch = "orig.ident", 
+  append = TRUE,
+  srtList = NULL,
+  assay = NULL,
+  integration_method = "Harmony",    #c("Uncorrected", "Seurat", "scVI", "MNN", "fastMNN", "Harmony", "Scanorama", "BBKNN", "CSS", "LIGER", "Conos", "ComBat"),
+  do_normalization = NULL,
+  normalization_method = "LogNormalize",
+  do_HVF_finding = TRUE,
+  HVF_source = "separate",
+  HVF_method = "vst",
+  nHVF = 2000,
+  HVF_min_intersection = 1,
+  HVF = NULL,
+  do_scaling = TRUE,
+  vars_to_regress = NULL,
+  regression_model = "linear",
+  linear_reduction = "pca",
+  linear_reduction_dims = 50,
+  linear_reduction_dims_use = NULL,
+  linear_reduction_params = list(),
+  force_linear_reduction = FALSE,
+  nonlinear_reduction = "umap",
+  nonlinear_reduction_dims = 2,
+  nonlinear_reduction_params = list(),
+  force_nonlinear_reduction = TRUE,
+  do_cluster_finding = TRUE,
+  cluster_algorithm = "louvain",
+  cluster_resolution = 0.6,
+  cluster_reorder = TRUE)
+
+## 4.3 UMAP可视化---------------------------------------------------------------
+CellDimPlot(
+  srt = sc_obj, 
+  group.by = c("Group", "orig.ident"), 
+  split.by= "Group",
+  reduction = "HarmonyCluster",
+  title = "HarmonyCluster", 
+  theme_use = "theme_bw"
+)
+
+
+# 五、细胞类型注释--------------------------------------------------------------
+## 5.1 经典Marker定义-----------------------------------------------------------
+### 5.1.1 顶层大类 Marker-------------------------------------------------------
+top_markers <- list(
+  "T_Cells" = c("CD3D", "CD3E"),
+  "NK_Cells" = c("NCAM1", "KLRB1"),
+  "B_Cells" = c("CD79A", "CD19", "MS4A1"),
+  "Plasma" = c("SDC1", "MZB1", "JCHAIN"),
+  "Myeloid" = c("CD68", "CD14", "LYZ"),
+  "Erythro" = c("HBB", "HBA1")
+)
+
+### 5.1.2 T 细胞 & NK 细胞亚群--------------------------------------------------
+# 包含 CD4/CD8 分型及功能状态 (Naive, Memory, Effector, Treg)
+t_nk_markers  <- list(
+  # 1. 谱系定义 (Lineage)
+  "Lineage"     = c("CD3D", "CD3E", "CD4", "CD8A", "CD8B"),
+  
+  # 2. 共享 Naive 状态 (Shared Naive) 
+  "Naive"       = c("CCR7", "TCF7", "LEF1", "SELL"),
+  
+  # 3. CD4 特异性亚群 (CD4 Specifics)
+  "CD4_Treg"    = c("FOXP3", "IL2RA", "IKZF2"),
+  "CD4_Th1/Inf" = c("IFNG", "ISG15", "IFI44L"),
+  # 注意：CD4 CTL (GZMA) 这种通常会和 CD8 的毒性基因重叠，下面放在 Cytotoxic 组统一看
+  
+  # 4. CD8 特异性亚群 (CD8 Specifics)
+  "CD8_Exhaust" = c("LAG3", "TIGIT", "PDCD1"),
+  "MAIT"        = c("SLC4A10", "KLRB1", "ZBTB16"),
+  
+  # 5. 共享毒性/效应功能 (Cytotoxic: CD8 + NK + CD4_CTL)
+  "Cytotoxic"   = c("GZMA", "GZMB", "GNLY", "PRF1", "NKG7"),
+  
+  # 6. NK 特异性 (NK Specifics)
+  "NK_Res/Bright" = c("XCL1", "XCL2", "NCAM1"), # CD56(NCAM1)
+  "NK_Circ/Dim"   = c("FCGR3A", "FGFBP2")       # CD16(FCGR3A)
+)
+### 5.1.3 B 细胞 & 浆细胞亚群---------------------------------------------------
+b_plasma_markers <- list(
+  # B Cells
+  "B_Naive"      = c("IGHM", "IGHD", "TCL1A"),        # BEry.1
+  "B_Memory"     = c("CD27", "AIM2"),                 # BEry.3 (Switched Memory)
+  "B_Pro_Pre"    = c("RAG1", "RAG2", "MME"),          # BEry.10/12 (Pro/Pre B)
+  
+  # Plasma Cells
+  "Plasma_Core"  = c("SDC1", "MZB1", "JCHAIN"),
+  "Plasma_CCND1" = c("CCND1"),                        # 常见的骨髓瘤异常(PDF虽然主要提标记但这是临床常见)
+  "Plasma_Prolif"= c("MKI67", "TOP2A")                # 增殖性浆细胞
+)
+
+### 5.1.4 髓系细胞亚群----------------------------------------------------------
+myeloid_markers <- list(
+  "Mono_CD14"    = c("CD14", "S100A8", "S100A9"),     # Myeloid.0
+  "Mono_CD16"    = c("FCGR3A", "MS4A7"),              # Myeloid.4 (Non-classical)
+  "DC_cDC1"      = c("CLEC9A", "XCR1"),               # Myeloid.11.1
+  "DC_cDC2"      = c("CD1C", "FCER1A"),               # Myeloid.11.0
+  "DC_pDC"       = c("IL3RA", "LILRA4", "IRF8"),      # Myeloid.11.2 / BEry.11
+  "Neutrophil"   = c("MPO", "ELANE", "CSF3R")         # Myeloid.10/13
+)
+
+
+## 5.2 查看不同cluster中Marker表达情况------------------------------------------
+Idents(sc_obj) <- "Harmonyclusters" # 或者你用的 resolution 列名
+
+### 5.2.1 顶层大类--------------------------------------------------------------
+DotPlot(sc_obj, 
+        features = top_markers, 
+        cols = c("lightgrey", "black")) + 
+  RotatedAxis() +
+  ggtitle("Major Lineages Check")+
+  my_global_theme
+
+### 5.2.2 T / NK----------------------------------------------------------------
+DotPlot(sc_obj, 
+        features = t_nk_markers,
+        cols = c("lightgrey", "#193E8F")) + 
+  RotatedAxis() +
+  ggtitle("T & NK Subtypes Annotation")+
+  my_global_theme
+
+### 5.2.3 B / Plasma------------------------------------------------------------
+DotPlot(sc_obj, 
+        features = b_plasma_markers,
+        cols = c("lightgrey", "#eb5c20"))+ 
+  RotatedAxis() +
+  ggtitle("B & Plasma Subtypes Annotation")+
+  my_global_theme
+
+### 5.2.4 髓系------------------------------------------------------------------
+DotPlot(sc_obj, 
+        features = myeloid_markers,
+        cols = c("lightgrey", "#329845")) + 
+  RotatedAxis() +
+  ggtitle("Myeloid Subtypes Annotation")+
+  my_global_theme
+
+
+## 5.3 注释---------------------------------------------------------------------
+sc_obj$cell_type_annotation <- sc_obj$Harmonyclusters
+
+### 5.3.1 定义注释字典----------------------------------------------------------
+new_names <- c(
+  # --- NK Cells ---
+  "1"  = "NK_Dim",           # 成熟NK (CD16+)
+  "2"  = "NK_Bright",        # 细胞因子型NK (CD56++, XCL1+)
+  
+  # --- T Cells ---
+  "3"  = "CD4_Naive",        # 初始CD4
+  "4"  = "CD4_Naive",        # 初始CD4 (分为两个簇很常见)
+  "5"  = "CD8_Effector",     # 效应CD8 (GZMB+)
+  "6"  = "CD8_Naive",        # 初始CD8 (CCR7+ CD8+)
+  "7"  = "CD4_Th1_Inf",      # 干扰素反应型 CD4
+  "8"  = "MAIT",             # 粘膜相关恒定T
+  "9"  = "CD4_Treg",         # 调节性T (FOXP3+)
+  "10" = "CD8_Exhaust",      # 耗竭CD8 (LAG3/TIGIT)
+  "11" = "NKT",              # NKT细胞 (CD3+ 但有 NK 毒性特征)
+  
+  # --- Myeloid (DC/Mono) ---
+  "12" = "pDC",              # 浆细胞样DC (LILRA4+)
+  "13" = "DC_cDC1",          # cDC1 (CLEC9A+)
+  "19" = "DC_cDC2",          # cDC2 (CD1C+)
+  "17" = "Mono_CD16",        # 非经典单核 (CD16+)
+  "18" = "Mono_CD14",        # 经典单核 (CD14+)
+  
+  # --- B / Plasma ---
+  "14" = "Plasma_Prolif",    # 增殖浆细胞 (MKI67+)
+  "15" = "B_Memory",         # 记忆B (CD27+)
+  "16" = "B_Naive",          # 初始B (TCL1A+)
+  "20" = "Plasma",           # 浆细胞 (SDC1+)
+  
+  # --- Erythroid ---
+  "21" = "Erythro"           # 红细胞 (HBB+)
+)
+
+### 5.3.2 完成注释--------------------------------------------------------------
+sc_obj <- RenameIdents(sc_obj, new_names)
+sc_obj$cell_type <- Idents(sc_obj)
+
+### 5.3.3 绘图------------------------------------------------------------------
+CellDimPlot(
+  srt = sc_obj, 
+  group.by = c("cell_type"), 
+  reduction = "HarmonyUMAP2D",
+  title = "HarmonyCluster", 
+  theme_use = "theme_bw",
+  label = T,
+  label_insitu = T,
+  label_repel = T)+
+  my_global_theme
+
+
+
+# 六、基因差异分析--------------------------------------------------------------
+## 6.1 进行基因差异分析---------------------------------------------------------
+sc_obj <- RunDEtest(srt = sc_obj, 
+                    group_by = "cell_type", 
+                    fc.threshold = 1, 
+                    only.pos = FALSE)
+
+## 6.2 可视化展示---------------------------------------------------------------
+VolcanoPlot(srt = sc_obj,
+            DE_threshold = "avg_log2FC > 0 & p_val_adj < 0.05",
+            group_by = "cell_type")
+
+
+## 6.3 保存差异基因-------------------------------------------------------------
+DEGs <- sc_obj@tools$DEtest_cell_type$AllMarkers_wilcox
+DEGs <- DEGs[with(DEGs, avg_log2FC > 1 & p_val_adj < 0.05), ]
+write.xlsx(DEGs, file = "DEGs.xlsx")
+
+
+# 七、富集分析------------------------------------------------------------------
+## 7.1 用转录因子和表面蛋白注释特征---------------------------------------------
+sc_obj <- AnnotateFeatures(sc_obj, 
+                           species = "Homo_sapiens", 
+                           IDtype = "symbol",
+                           db = c("GeneType", "TF"),
+                           db_update = F,
+                           mirror = "useast")
+
+## 7.2 所有富集分析结果---------------------------------------------------------
+### 7.2.1 Map图合集绘制---------------------------------------------------------
+ht <- FeatureHeatmap(
+  srt = sc_obj, 
+  group.by = "cell_type", 
+  features = DEGs$gene, feature_split = DEGs$group1,
+  species = "Homo_sapiens", 
+  db = c("GO_BP", "GO_MF","GO_CC", "KEGG", "WikiPathway", "Reactome", "PFAM", "MP"),
+  anno_terms = TRUE,
+  feature_annotation = c("GeneType", "TF"),
+  mirror = "useast"
+)
+
+
+### 7.2.1 保存Map图-------------------------------------------------------------
+pdf("Rich.pdf", width = 50, height = 20)
+print(ht$plot)
+dev.off()
+
+
+
+## 7.3 过表征富集（不同数据库）-------------------------------------------------
+sc_obj <- RunEnrichment(
+  srt = sc_obj, 
+  group_by = "cell_type", 
+  db = c("GO_BP", "GO_MF","GO_CC", "KEGG", "WikiPathway", "Reactome", "PFAM", "MP"), 
+  species = "Homo_sapiens",
+  DE_threshold = "avg_log2FC > log2(1.5) & p_val_adj < 0.05",
+  mirror = "useast"
+)
+EnrichmentPlot(
+  srt = sc_obj, 
+  group_by = "cell_type", 
+  test.use = "wilcox",
+  db = "GO_BP",
+  plot_type = "bar",
+  character_width = 30
+)
+# --_----------[function]----------------
+# 循环♻️查看所有数据库分析结果--------------------------------------------------
+# 1. 定义你要分析的所有数据库列表
+db_list <- c("GO_BP", "GO_MF", "GO_CC", "KEGG", "WikiPathway", "Reactome", "PFAM", "MP")
+
+# 2. 使用循环批量生成并保存图片
+for (current_db in db_list) {
+  
+  # 打印进度提示
+  message(paste0("\n=================================================="))
+  message(paste0("正在分析数据库: ", current_db, " (", which(db_list == current_db), "/", length(db_list), ")"))
+  
+  # 使用 tryCatch 防止某个数据库报错导致整个循环中断
+  tryCatch({
+    
+    # --- 核心绘图函数 ---
+    p <- EnrichmentPlot(
+      srt = sc_obj, 
+      group_by = "cell_type", # 使用你刚才定义的大类
+      db = current_db,              # 当前循环到的数据库
+      plot_type = "bar",            # 绘图类型：条形
+      character_width = 30
+    )
+    
+    # --- 保存图片 ---
+    # 文件名会自动命名为：Enrichment_GO_BP.pdf, Enrichment_KEGG.pdf 等
+    file_name <- paste0("Enrichment_", current_db, ".pdf")
+    
+    ggsave(filename = file_name, plot = p, width = 20, height = 20)
+    message(paste0("✅ 成功保存: ", file_name))
+    
+    # 在 RStudio 窗口中也打印一下（只显示最后一张）
+    print(p)
+    
+  }, error = function(e) {
+    # 如果出错（比如网络断了），打印错误信息但继续下一个
+    message(paste0("❌ 数据库 ", current_db, " 分析失败，跳过。"))
+    message("错误信息:", e$message)
+  })
+}
+
+wzl_enrichment(
+  srt = sc_obj, 
+  group_by = "cell_type", 
+  file_name = "My_Project_Enrichment_All.pdf", # 自定义文件名
+  width = 20,  # 自定义宽度
+  height = 20  # 自定义高度
+)
+
+
+## 7.4 GSEA富集分析-------------------------------------------------------------
+### 7.4.1 富集分析--------------------------------------------------------------
+sc_obj <- RunGSEA(
+  srt = sc_obj, 
+  group_by = "cell_type", 
+  db = c("GO_BP", "GO_MF", "GO_CC", "KEGG", "WikiPathway", "Reactome", "PFAM", "MP"), 
+  species = "Homo_sapiens",
+  DE_threshold = "p_val_adj < 0.05",
+  mirror = "useast"
+)
+
+
+### 7.4.2 保存GSEA富集分析结果--------------------------------------------------
+GSEA_results <- as.data.frame(sc_obj@tools[["GSEA_cell_type_wilcox"]][["enrichment"]])
+write.xlsx(GSEA_results, file = "GSEA_results.xlsx")
+
+
+### 7.4.3 通路可视化展示--------------------------------------------------------
+# 指定通路展示
+GSEAPlot(srt = sc_obj, 
+         db = "GO_BP",                      # 定义数据库
+         group_by = "cell_type",            # 定义分组
+         group_use = "Plasma",              # 定义细胞类型
+         geneSetID = "GO:0043043",          # 定义通路ID
+         plot_type = "line")
+
+
+# Top20通路展示
+GSEAPlot(srt = sc_obj, 
+         db = "GO_BP",
+         group_by = "cell_type", 
+         group_use = "Plasma",
+         plot_type = "line", topTerm = 20)
+
+
+# 八、拟时序分析----------------------------------------------------------------
+## 8.1 Slingshot轨迹推断--------------------------------------------------------
+# 本部分以T细胞为例进行演示
+### 8.1.1 提取待分析细胞类型----------------------------------------------------
+t_cell_types <- c("CD4_Naive", "CD4_Th1_Inf", "CD4_Treg", "CD8_Naive", 
+                  "CD8_Effector", "CD8_Exhaust", "MAIT", "NKT")
+sc_t <- subset(sc_obj, cell_type %in% t_cell_types)
+
+
+### 8.1.2 标准化、寻找高变基因、归一化、PCA降维---------------------------------
+sc_t <- NormalizeData(sc_t)
+sc_t <- FindVariableFeatures(sc_t, selection.method = "vst", nfeatures = 2000)
+sc_t <- ScaleData(sc_t) 
+sc_t <- RunPCA(sc_t, features = VariableFeatures(object = sc_t))
+
+
+### 8.1.3 Harmony整合、UMAP降维-------------------------------------------------
+sc_t <- RunHarmony(sc_t, group.by.vars = "orig.ident") # 或你的批次列名
+sc_t <- RunUMAP(sc_t, dims = 1:20, reduction = "harmony")
+CellDimPlot(sc_t, group.by = "cell_type", reduction = "UMAP")
+
+### 8.1.4 Slingshot-------------------------------------------------------------
+sc_t <- RunSlingshot(srt = sc_t, 
+                     group.by = "cell_type", 
+                     reduction = "UMAP", 
+                     dims = 1:2,
+                     start = "CD4_Naive", # 此时可以尝试指定起点
+                     lineage_palette = "Dark2")
+
+lin_cols <- colnames(sc_t@meta.data)[grep("^Lineage\\d+$", colnames(sc_t@meta.data))]
+print(paste("检测到的轨迹数量:", length(lin_cols)))
+
+
+### 8.1.5 轨迹可视化------------------------------------------------------------
+CellDimPlot(sc_t, 
+            group.by = "cell_type", 
+            reduction = "UMAP", 
+            lineages = paste0("Lineage", 1:10),    # 此处根据研究选择lineage
+            lineages_span = 0.75,
+            label = TRUE,
+            label_insitu = TRUE)
+
+
+## 8.2 基因动态分析（Dynamic features）-----------------------------------------
+sc_obj <- RunDynamicFeatures(srt = sc_obj, 
+                             lineages = c("Lineage1", "Lineage2"), 
+                             n_candidates = 200)
+ht <- DynamicHeatmap(
+  srt = sc_obj, lineages = c("Lineage1"),
+  use_fitted = TRUE, n_split = 6, reverse_ht = "Lineage1",
+  species = "Homo_sapiens", db = "GO_BP", 
+  anno_terms = TRUE, anno_keys = TRUE, anno_features = TRUE,
+  heatmap_palette = "viridis", cell_annotation = "cell_type",
+  separate_annotation = list("cell_type"),
+  feature_annotation = c("TF"),
+  pseudotime_label = 25,
+  height = 5, width = 2,
+  mirror = "useast"
+)
+print(ht$plot)
+
+
+DynamicPlot(
+  srt = sc_obj, lineages = c("Lineage1", "Lineage2"), group.by = "cell_type",
+  features = c("Plk1", "Hes1", "Neurod2", "Ghrl", "Gcg", "Ins2"),
+  compare_lineages = TRUE, compare_features = FALSE
+)
+
+
+FeatureStatPlot(
+  srt = sc_obj, group.by = "cell_type", bg.by = "cell_type",
+  stat.by = c("Sox9", "Neurod2", "Isl1", "Rbp4"), add_box = TRUE,
+  comparisons = list(
+    c("Ductal", "Ngn3 low EP"),
+    c("Ngn3 high EP", "Pre-endocrine"),
+    c("Alpha", "Beta")
+  )
+)
+
+
+## 8.3 Monocle3-----------------------------------------------------------------
+### 8.3.1 设置起点细胞 (Crucial)------------------------------------------------
+# Monocle3 需要明确指定从哪些细胞开始计算伪时间，根据实际情况修改
+start_cluster <- "CD4_Naive"
+
+# 获取起点细胞的 Barcode ID
+root_cells_ids <- colnames(sc_t)[sc_t$cell_type == start_cluster]
+
+### 8.3.2 运行 Monocle3 分析----------------------------------------------------
+sc_t <- RunMonocle3(
+  srt = sc_t,
+  annotation = "cell_type",       # 用于注释的元数据列名
+  assay = "RNA",                  # 使用 RNA assay (或 Integrated)
+  reduction = "umap",             # 使用之前算好的 UMAP 坐标
+  
+  # 关于 clusters 参数的说明：
+  # NULL (推荐): 让 Monocle3 重新聚类并寻找分区 (Partition)，这更能反映数据的自然拓扑结构
+  # "seurat_clusters": 强行使用 Seurat 的聚类结果构建轨迹
+  clusters = NULL,                
+  root_cells = root_cells_ids,    # [重点：指定起点，自动计算伪时间]
+  
+  # 其他参数
+  k = 50,                         # 邻居数量，细胞少可调小 (如 20)
+  close_loop = FALSE,             # T细胞分化通常是树状的，不是环状的，建议关掉
+  use_partition = TRUE            # 是否允许数据存在不连通的分区
+)
+
+### 8.3.3 可视化----------------------------------------------------------------
+# 1. 提取可视化元素
+traj_graph <- sc_t@tools$Monocle3$trajectory
+milestones <- sc_t@tools$Monocle3$milestones
+
+# 2. 查看 Monocle3 划分的分区 (Partitions)
+# 理想情况下，所有 T 细胞应该都在同一个 Partition (如 "1") 内
+p1 <- CellDimPlot(sc_t, 
+                  group.by = "Monocle3_partitions", 
+                  reduction = "umap", 
+                  label = TRUE, 
+                  theme_use = "theme_blank") + 
+  traj_graph + 
+  ggtitle("Monocle3 Partitions")
+
+# 3. 叠加之前的细胞类型注释
+p2 <- CellDimPlot(sc_t, 
+                  group.by = "cell_type", 
+                  reduction = "umap", 
+                  label = TRUE, 
+                  label_repel = TRUE,
+                  theme_use = "theme_blank") + 
+  traj_graph + 
+  ggtitle("Trajectory on Cell Types")
+
+# 4. 伪时间热图 (Pseudotime)
+p3 <- FeatureDimPlot(sc_t, 
+                     features = "Monocle3_Pseudotime", 
+                     reduction = "umap", 
+                     theme_use = "theme_blank") + 
+  traj_graph + 
+  ggtitle("Pseudotime")
+
+print(p1 + p2 + p3)
+
+## 8.4 RunPalantir--------------------------------------------------------------
+### 8.4.1 设置起点与终点--------------------------------------------------------
+my_start <- "CD4_Naive"
+my_terminals <- c("CD8_Exhaust", "CD4_Th1_Inf", "CD4_Treg") 
+
+### 8.4.2 运行RunPalantir-------------------------------------------------------
+reduction_used <- "harmony" # 如果你之前跑过 RunHarmony，这里改成 "harmony"
+
+sc_t <- RunPalantir(
+  srt = sc_t,
+  group_by = "cell_type",
+  
+  # 降维方式
+  linear_reduction = reduction_used,  # 用于计算扩散图 (Diffusion Map)
+  nonlinear_reduction = "umap",       # 用于画图
+  
+  # 起点和终点设置
+  early_group = my_start,             # 指定起点组
+  use_early_cell_as_start = TRUE,     # 让算法自动在起点组里找一个起始细胞
+  terminal_groups = my_terminals,     # 指定终点组
+  
+  # 算法参数
+  n_pcs = 30,           # 使用多少个 PC
+  n_neighbors = 30,     # 近邻数
+  num_waypoints = 500,  # 采样点数，细胞多时可调大到 1200，细胞少(几千个)用 500 够了
+  n_jobs = 4            # 并行线程数
+)
+
+### 8.4.3 可视化----------------------------------------------------------------
+# 1. 拟时序 (Pseudotime)
+p1 <- FeatureDimPlot(sc_t, 
+                     features = "palantir_pseudotime", 
+                     reduction = "umap",
+                     theme_use = "theme_blank") +
+  ggtitle("Palantir Pseudotime")
+
+# 2. 分化潜能 (Differentiation Potential / Entropy)
+# 红色/高值 = 干性强，可塑性高
+# 蓝色/低值 = 命运已定，分化完成
+p2 <- FeatureDimPlot(sc_t, 
+                     features = "palantir_diff_potential", 
+                     reduction = "umap",
+                     theme_use = "theme_blank") +
+  ggtitle("Plasticity (Entropy)")
+
+# 3. 终点命运概率 (Fate Probabilities)
+prob_cols <- intersect(colnames(sc_t@meta.data), my_terminals)
+if(length(prob_cols) == 0) {
+  prob_cols <- paste0(my_terminals, "_diff_potential") 
+}
+
+p3 <- FeatureDimPlot(sc_t, 
+                     features = prob_cols, 
+                     reduction = "umap", 
+                     combine = TRUE,
+                     theme_use = "theme_blank") + 
+  plot_layout(guides = "collect")
+
+(p1 + p2) / p3
+
+
+## 8.5 Monocle2 ----------------------------------------------------------------
+### 8.5.1 构建CellDataSet对象---------------------------------------------------
+# 提取counts矩阵、meta.data、基因注释信息
+counts <- GetAssayData(sc_t, assay = "RNA", slot = "counts")
+meta_data <- new("AnnotatedDataFrame", data = sc_t@meta.data)
+fData <- data.frame(gene_short_name = row.names(counts), row.names = row.names(counts))
+fd <- new("AnnotatedDataFrame", data = fData)
+
+# 构建 CDS 对象
+cds <- newCellDataSet(as(as.matrix(counts), "sparseMatrix"),
+                      phenoData = meta_data,
+                      featureData = fd,
+                      lowerDetectionLimit = 0.5,
+                      expressionFamily = negbinomial.size()) # 适用于 UMI 计数数据
+
+# 预估 Size Factors 和 Dispersion
+cds <- estimateSizeFactors(cds)
+cds <- estimateDispersions(cds)
+
+
+### 8.5.2 选择“排序基因” (Ordering Genes)---------------------------------------
+# 过滤低表达基因 (提高计算速度)
+cds <- detectGenes(cds, min_expr = 0.1)
+expressed_genes <- row.names(subset(fData(cds), num_cells_expressed >= 10))
+
+# 基于cell_type寻找差异基因
+diff_test_res <- differentialGeneTest(cds[expressed_genes,],
+                                      fullModelFormulaStr = "~cell_type",
+                                      cores = 64) 
+
+# 定义用于排序的基因(q-value < 0.01)
+ordering_genes <- row.names(subset(diff_test_res, qval < 0.01))
+
+# 将这些基因标记为“排序基因”
+cds <- setOrderingFilter(cds, ordering_genes)
+plot_ordering_genes(cds)
+
+
+### 8.5.3 降维与构建轨迹 (DDRTree)----------------------------------------------
+# DDRTree法降维
+cds <- reduceDimension(cds, 
+                       max_components = 2,
+                       method = 'DDRTree')
+
+# 计算拟时序
+cds <- orderCells(cds)
+
+
+### 8.5.4 指定起点 (Root State)并重算伪时间-------------------------------------
+# 查看Stage
+plot_cell_trajectory(cds, color_by = "cell_type") + 
+  facet_wrap(~cell_type, nrow = 3)
+plot_cell_trajectory(cds, color_by = "State")
+
+# 重新排序，指定起点
+# 指定起点方法一：人工查看
+my_root_state <- 1 # 根据实际情况修改
+
+# 指定起点方法二：自动寻找
+# 定义寻找起点的函数
+GM_state <- function(cds){
+  if (length(unique(pData(cds)$State)) > 1){
+    T0_counts <- table(pData(cds)$State, pData(cds)$cell_type)[,"CD4_Naive"] # 此处定义起点细胞类型
+    return(as.numeric(names(T0_counts)[which.max(T0_counts)]))
+  } else {
+    return (1)
+  }
+}
+
+# 获取起点 State
+my_root_state <- GM_state(cds)
+print(paste("自动识别的起点 State 是:", my_root_state))
+
+# 完成重新排序
+cds <- orderCells(cds, root_state = my_root_state)
+
+
+### 8.5.5 可视化----------------------------------------------------------------
+# 1. 按照细胞类型着色 (查看分化分布)
+p1 <- plot_cell_trajectory(cds, color_by = "cell_type") + 
+  scale_color_brewer(palette = "Dark2") +
+  theme(legend.position = "right") +
+  ggtitle("Cell Types on Trajectory")
+
+# 2. 按照拟时序着色 (查看时间进程)
+# 颜色越深代表分化时间越晚
+p2 <- plot_cell_trajectory(cds, color_by = "Pseudotime") + 
+  scale_color_viridis_c(option = "magma") +
+  ggtitle("Pseudotime")
+
+# 3. 按照 State 着色 (查看分支结构)
+p3 <- plot_cell_trajectory(cds, color_by = "State") +
+  ggtitle("Tree States")
+
+# 4. 保存分析结果
+pdf("Monocle2.pdf")
+p1 + p2
+dev.off()
+
+
+### 8.5.6 探究指定基因随时序变化情况--------------------------------------------
+# 1. 挑选感兴趣的基因 (需要这些基因在cds中，否则会报错)
+genes_to_test <- c("CCR7", "LEF1", "TCF7", # Naive markers
+                   "GZMB", "PRF1", "NKG7", # Effector markers
+                   "meta_dataCD1", "CTLA4", "LAG3") # Exhaustion markers
+cds_subset <- cds[genes_to_test,]
+
+# 2. 绘制基因随伪时间变化的趋势图
+plot_genes_in_pseudotime(cds_subset, color_by = "cell_type", ncol = 3)
+
+
+
+### 8.5.7 寻找随拟时序显著变化的基因--------------------------------------------
+# 1. 基于拟时序进行差异分析
+diff_test_time <- differentialGeneTest(cds[ordering_genes, ],
+                                       fullModelFormulaStr = "~sm.ns(Pseudotime)",
+                                       cores = 64) # 根据你的电脑核心数调整
+
+# 2. 筛选显著基因(筛选 q-value < 0.01 的基因)
+sig_gene_names <- row.names(subset(diff_test_time, qval < 0.01))
+
+# 3. 可视化 Top 基因
+top_genes <- head(sig_gene_names, 4) # 挑选top基因
+plot_genes_in_pseudotime(cds[top_genes,], 
+                         color_by = "cell_type", 
+                         ncol = 2)
+
+
+### 8.5.8 基因表达模式聚类（绘制拟时序热图）------------------------------------
+# 1. 确保基因列表是纯字符向量，且不含 NA
+sig_gene_names <- as.character(na.omit(sig_gene_names))
+
+# 2. 过滤：保留在至少 10% 的细胞中表达的基因
+min_cells <- 0.1 * ncol(cds)                #此处根据研究选择过滤标准
+valid_genes <- row.names(subset(fData(cds), num_cells_expressed > min_cells))
+
+# 3. 取交集：既要是显著差异基因，又要表达稍微广泛一点
+robust_genes <- intersect(sig_gene_names, valid_genes)
+print(paste("过滤前的基因数:", length(sig_gene_names)))
+print(paste("过滤后的稳健基因数:", length(robust_genes)))
+
+# 4. 绘制拟时序热图
+number_clusters <- 4
+hm <- plot_pseudotime_heatmap(cds[robust_genes, ],
+                              num_clusters = number_clusters,   # 通常将基因分成4-6类较为合适
+                              cores = 64,
+                              show_rownames = FALSE, # 基因太多时不显示名字，否则看不清
+                              return_heatmap = TRUE) # 返回对象以便后续提取基因列表
+
+# 5. 提取每个cluster内基因，后续可行富集分析
+gene_clusters <- cutree(hm$tree_row, k = number_clusters)
+cluster_df <- data.frame(
+  gene_short_name = names(gene_clusters),
+  cluster = gene_clusters,
+  stringsAsFactors = FALSE
+)
+cluster_df <- cluster_df[order(cluster_df$cluster), ]
+write.csv(cluster_df, file = "Pseudotime_Heatmap_Clusters.csv", row.names = FALSE)
+
+
+### 8.5.9 分支分析--------------------------------------------------------------
+# 1. 绘图并标记分支点
+plot_cell_trajectory(cds, color_by = "State") +
+  ggtitle("查看分支点 (黑色圈出的数字)")
+
+# 2. 设置待分析分支点
+my_branch_point <- 1
+
+# 3. 确定要分析的基因列表
+# 3.1 分析所有基因
+all_genes <- row.names(cds)
+# 3.2 分析差异基因
+all_genes <- row.names(subset(diff_test_res, qval < 0.01))
+
+# 4. BEAM分析
+# 定义分块函数，每次处理 50-100 个基因，防止内存溢出
+chunk_size <- 50 
+gene_chunks <- split(all_genes, ceiling(seq_along(all_genes) / chunk_size))
+print(paste("总共需要计算", length(gene_chunks), "个批次"))
+beam_results_list <- list()
+for (i in 1:length(gene_chunks)) {
+  chunk_genes <- gene_chunks[[i]]
+  
+  # 打印进度
+  message(paste0("正在处理第 ", i, " / ", length(gene_chunks), " 批次..."))
+  
+  tryCatch({
+    res <- BEAM(cds[chunk_genes, ], 
+                branch_point = my_branch_point, 
+                progenitor_method = "duplicate", 
+                cores = 4) 
+    
+    beam_results_list[[i]] <- res
+    
+  }, error = function(e) {
+    message(paste("第", i, "批次出错:", e$message))
+    # 出错不中断，继续跑下一个
+    beam_results_list[[i]] <- NULL
+  })
+  gc() 
+}
+
+# 5. 合并、排序、筛选、保存结果
+final_beam_res <- do.call(rbind, beam_results_list)
+final_beam_res <- final_beam_res[order(final_beam_res$qval), ]
+beam_sig_genes <- row.names(subset(final_beam_res, qval < 0.01))
+saveRDS(final_beam_res, file = "BEAM_results_chunked.rds")
+saveRDS(beam_sig_genes, file = "BEAM_sig_results.rds")
+
+
+# 6. 绘制分支热图 ===
+# Top100基因
+top_beam_genes <- head(beam_sig_genes, 100)
+plot_genes_branched_heatmap(cds[top_beam_genes,],
+                            branch_point = my_branch_point,
+                            num_clusters = 3, # 把基因分成 3 类模式
+                            cores = 1,
+                            use_gene_short_name = TRUE,
+                            show_rownames = TRUE) # 基因少的时候可以显示名字
+
+
+
+# 挑选几个关键基因，并确保在cds对象中
+check_genes <- c("PDCD1", "TCF7", "GZMB", "CCR7")
+valid_genes <- check_genes[check_genes %in% row.names(cds)]
+
+if(length(valid_genes) > 0){
+  plot_genes_branched_pseudotime(cds[valid_genes,],
+                                 branch_point = my_branch_point,
+                                 color_by = "cell_type", # 也可以改为 "State"
+                                 ncol = 2)
+}
+
+
+# 九、细胞通讯分析（Cellchat）--------------------------------------------------
+## 9.1 数据准备与对象拆分-------------------------------------------------------
+### 9.1.1 拆分Seurat对象--------------------------------------------------------
+seurat_list <- SplitObject(sc_obj, split.by = "Group")  # 依据Group进行拆分 
+print(names(seurat_list))
+
+### 9.1.2 定义数据库(人类)------------------------------------------------------
+# 可供选择数据库类型：“Secreted Signaling”, “ECM-Receptor”, “Cell-Cell Contact”, “Non-protein Signaling”
+CellChatDB <- CellChatDB.human
+showDatabaseCategory(CellChatDB)
+CellChatDB.use <- subsetDB(CellChatDB, 
+                           search = "Secreted Signaling", 
+                           key = "annotation")
+
+### 9.1.3 运行CellChat pipeline-------------------------------------------------
+# 批量创建 CellChat 对象并运行基础推理的函数
+run_cellchat_pipeline <- function(seurat_object, group_name) {
+  
+  message(paste0("正在处理分组: ", group_name))
+  
+  # A. 创建对象
+  # 使用 'RNA' assay 的 data 层 (标准化数据)
+  cellchat <- createCellChat(object = seurat_object, 
+                             group.by = "cell_type", 
+                             assay = "RNA")
+  
+  # B. 设置数据库
+  cellchat@DB <- CellChatDB.use
+  
+  # C. 预处理
+  cellchat <- subsetData(cellchat) 
+  cellchat <- identifyOverExpressedGenes(cellchat)
+  cellchat <- identifyOverExpressedInteractions(cellchat)
+  
+  # D. 推断通讯网络 (核心步骤)
+  # type = "triMean" 是推荐的稳健方法
+  cellchat <- computeCommunProb(cellchat, type = "triMean")
+  
+  # 过滤低细胞数的通讯 (可选，防止只有几个细胞的亚群产生噪音)
+  cellchat <- filterCommunication(cellchat, min.cells = 10)
+  
+  # E. 推断信号通路级别的通讯
+  cellchat <- computeCommunProbPathway(cellchat)
+  
+  # F. 计算聚合网络
+  cellchat <- aggregateNet(cellchat)
+  
+  # G. 计算网络中心性 (为后续系统分析做准备)
+  cellchat <- netAnalysis_computeCentrality(cellchat, slot.name = "netP")
+  
+  return(cellchat)
+}
+
+# 对拆分后的每个组运行流程
+cellchat_list <- list()
+for (group in names(seurat_list)) {
+  cellchat_list[[group]] <- run_cellchat_pipeline(seurat_list[[group]], group)
+}
+
+# 保存结果
+saveRDS(cellchat_list, "cellchat_list_processed.rds")
+
+
+## 9.2 单个数据集可视化---------------------------------------------------------
+### 9.2.1 提取某个对象进行展示--------------------------------------------------
+cc_obj <- cellchat_list[[1]]              # 或者 cellchat_list[["HV"]]
+group_name <- names(cellchat_list)[1]
+
+### 9.2.2 概览：聚合网络可视化 (Circle Plot)------------------------------------
+groupSize <- as.numeric(table(cc_obj@idents))
+par(mfrow = c(1,2), xpd=TRUE)
+netVisual_circle(cc_obj@net$count, vertex.weight = groupSize, weight.scale = T, 
+                 label.edge= F, title.name = "Number of interactions")
+netVisual_circle(cc_obj@net$weight, vertex.weight = groupSize, weight.scale = T, 
+                 label.edge= F, title.name = "Interaction weights")
+
+### 9.2.3 细分：单个信号通路的可视化--------------------------------------------
+# 查看有哪些显著的通路
+print(cc_obj@netP$pathways)
+# 选择一个通路，例如 "CXCL" 或 "TGFb" (请根据 print 结果替换)
+pathways.show <- cc_obj@netP$pathways[1]   # 这里需要指定一个通路
+
+# A. 层级图 (Hierarchy Plot)
+# 需要定义接收者 (vertex.receiver)，假设我们关注 T 细胞接收信号
+# 找到 cell_type 中包含 "TC" 或 "T cell" 的索引
+t_cell_indices <- grep("T", levels(cc_obj@idents)) # 简单匹配含 T 的名字
+if(length(t_cell_indices) > 0){
+  vertex.receiver <- t_cell_indices
+  netVisual_aggregate(cc_obj, 
+                      signaling = pathways.show, 
+                      vertex.receiver = vertex.receiver,  # 信号接受者
+                      layout = "hierarchy")
+}
+
+# B. 和弦图 (Chord Diagram)
+par(mfrow=c(1,1))
+netVisual_aggregate(cc_obj, signaling = pathways.show, layout = "chord")
+
+# C. 热图 (Heatmap)
+par(mfrow=c(1,1))
+netVisual_heatmap(cc_obj, signaling = pathways.show, color.heatmap = "Reds")
+
+### 9.2.4 贡献度分析：配体-受体对 (L-R pairs)-----------------------------------
+# 查看该通路下哪个 L-R 对贡献最大
+netAnalysis_contribution(cc_obj, signaling = pathways.show)
+
+### 9.2.5. 气泡图 (Bubble Plot)-------------------------------------------------
+# 展示从特定细胞群发出的所有信号
+# 例如：查看 "Inflam. FIB" (假设你有这个类型) 发出的信号
+# 修改 sources.use 为你的细胞类型索引或名称
+netVisual_bubble(cc_obj, sources.use = c(1, 2), remove.isolate = FALSE) 
+
+### 9.2.6 识别信号角色 (发送者/接收者/中间人)-----------------------------------
+# A. 2D 散点图
+netAnalysis_signalingRole_scatter(cc_obj)
+
+# B. 热图展示传入/传出信号模式
+ht1 <- netAnalysis_signalingRole_heatmap(cc_obj, pattern = "outgoing", width = 8, height = 10)
+ht2 <- netAnalysis_signalingRole_heatmap(cc_obj, pattern = "incoming", width = 8, height = 10)
+ht1 + ht2
+
+
+### 9.2.7 模式识别--------------------------------------------------------------
+# 识别细胞如何协同发送信号 (NMF分解)
+k <- selectK(cc_obj, pattern = "outgoing") # 确定最佳k值
+nPatterns = 8    # 根据图片修改k值
+cc_obj <- identifyCommunicationPatterns(cc_obj, pattern = "outgoing", k = nPatterns)
+
+# 河流图 (River plot)
+netAnalysis_river(cc_obj, pattern = "outgoing")
+
+# 点图
+netAnalysis_dot(cc_obj, pattern = "outgoing")
+
+
+## 9.3 多数据集对比分析---------------------------------------------------------
+### 9.3.1 合并 CellChat 对象----------------------------------------------------
+cellchat_merged <- mergeCellChat(cellchat_list, add.names = names(cellchat_list))
+
+### 9.3.2 总体交互数量对比------------------------------------------------------
+gg1 <- compareInteractions(cellchat_merged, show.legend = F, group = c(1,2))
+gg2 <- compareInteractions(cellchat_merged, show.legend = F, group = c(1,2), measure = "weight")
+gg1 + gg2
+
+### 9.3.3 差异交互比较----------------------------------------------------------
+# 圈图
+par(mfrow = c(1,2), xpd=TRUE)
+netVisual_diffInteraction(cellchat_merged, weight.scale = T)
+netVisual_diffInteraction(cellchat_merged, weight.scale = T, measure = "weight")
+
+# 热图
+gg1 <- netVisual_heatmap(cellchat_merged)
+gg2 <- netVisual_heatmap(cellchat_merged, measure = "weight")
+gg1 + gg2
+
+### 9.3.4 识别哪些细胞类型在疾病状态下变成了主要的信号发送者或接收者------------
+num.link <- sapply(cellchat_list, function(x) {rowSums(x@net$count) + colSums(x@net$count)-diag(x@net$count)})
+weight.MinMax <- c(min(num.link), max(num.link))
+gg <- list()
+for (i in 1:length(cellchat_list)) {
+  gg[[i]] <- netAnalysis_signalingRole_scatter(cellchat_list[[i]], title = names(cellchat_list)[i], weight.MinMax = weight.MinMax)
+}
+patchwork::wrap_plots(plots = gg)
+
+### 9.3.5 信息流对比（识别不同通路在不同组中特异性富集情况）--------------------
+gg1 <- rankNet(cellchat_merged, mode = "comparison", stacked = T, do.stat = TRUE, 
+               color.use = c("#407BD0","#A32A31"))
+gg2 <- rankNet(cellchat_merged, mode = "comparison", stacked = F, do.stat = TRUE,
+               color.use = c("#407BD0","#A32A31"))
+gg1 + gg2
+
+### 9.3.6 识别上调和下调的配体-受体对-------------------------------------------
+netVisual_bubble(cellchat_merged, sources.use = 1:5, targets.use = 1:5,  
+                 comparison = c(1, 2), max.dataset = 2, # max.dataset = 2 表示以第2组为基准，看在第2组中增加的信号
+                 title.name = "Increased signaling in Group 2", angle.x = 45, remove.isolate = T)
+
+netVisual_bubble(cellchat_merged, sources.use = 1:5, targets.use = 1:5,  
+                 comparison = c(1, 2), max.dataset = 1, 
+                 title.name = "Decreased signaling in Group 2", angle.x = 45, remove.isolate = T)
+
+### 9.3.7 联合流形学习----------------------------------------------------------
+# 基于功能相似性对信号通路进行聚类
+cellchat_merged <- computeNetSimilarityPairwise(cellchat_merged, type = "functional")
+cellchat_merged <- netEmbedding(cellchat_merged, type = "functional")
+cellchat_merged <- netClustering(cellchat_merged, type = "functional", do.parallel = FALSE)
+
+# 可视化
+netVisual_embeddingPairwise(cellchat_merged, type = "functional", label.size = 3.5)
+
+### 9.3.8 基因表达量对比--------------------------------------------------------
+plotGeneExpression(cellchat_merged, 
+                   signaling = "CXCL",   # 此处指定信号通路
+                   split.by = "datasets", 
+                   type = "violin")
+
+# 保存结果
+saveRDS(cellchat_merged, file = "cellchat_merged_comparison.rds")
+
+
+# 十一、InferCNV------------------------------------------------------------------
+
+
+
+# 十二、转录因子分析（SCENIC）--------------------------------------------------
+
+
+
+# 十三、代谢通路活性分析 (Metabolic Pathway Analysis)---------------------------
+
+
+# 怎样使用SCP创建的内容对接上述个性化分析内容
+
